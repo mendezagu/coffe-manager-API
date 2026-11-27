@@ -316,6 +316,8 @@ model Tenant {
   hotelVouchers  HotelVoucher[]
   reservations   Reservation[]
   waitlist       WaitlistEntry[]
+  fiscal         FiscalSettings?
+  invoices       Invoice[]
 
   @@map("tenants")
 }
@@ -366,6 +368,8 @@ model Sale {
   voucher   HotelVoucher? @relation(fields: [voucherId], references: [id], onDelete: SetNull)
   hotelId   String?
   hotel     Hotel?        @relation(fields: [hotelId], references: [id], onDelete: SetNull)
+
+  invoices Invoice[]
 
   @@unique([tenantId, checkoutId])
   @@index([tenantId, date])
@@ -1032,4 +1036,75 @@ model DeliveryOrder {
   @@unique([tenantId, number])
   @@index([tenantId, status])
   @@map("delivery_orders")
+}
+
+// ---------- Facturación electrónica (ARCA) ----------
+
+// Datos fiscales con los que factura cada negocio
+model FiscalSettings {
+  tenantId      String @id
+  tenant        Tenant @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  // monotributo | responsable_inscripto | exento
+  condition     String @default("monotributo")
+  cuit          String @default("") // 11 dígitos, sin guiones
+  pointOfSale   Int    @default(1) // punto de venta dado de alta en ARCA para web services
+  legalName     String @default("")
+  address       String @default("")
+  grossIncome   String @default("") // Ingresos Brutos
+  activityStart String @default("") // aaaa-mm-dd
+  // CUIT que la plataforma verificó que es de este negocio: sin eso no se factura en producción
+  // (el certificado es de Tavolapp: así nadie puede facturar a nombre de otro)
+  approvedCuit  String @default("")
+  // última prueba de conexión
+  lastCheckAt   DateTime?
+  lastCheckOk   Boolean   @default(false)
+  updatedAt     DateTime  @updatedAt
+
+  @@map("fiscal_settings")
+}
+
+// Ticket de acceso a ARCA (dura unas 12 horas). Token y firma se guardan cifrados.
+model ArcaTicket {
+  key       String   @id
+  payload   String
+  expiresAt DateTime
+
+  @@map("arca_tickets")
+}
+
+// Comprobantes electrónicos pedidos a ARCA
+model Invoice {
+  id       String  @id @default(uuid())
+  tenantId String
+  tenant   Tenant  @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  saleId   String?
+  sale     Sale?   @relation(fields: [saleId], references: [id], onDelete: SetNull)
+
+  env         String // homologacion | produccion
+  cuit        String // CUIT emisor
+  pointOfSale Int
+  type        Int // 1 A, 6 B, 11 C y sus notas de crédito
+  // número pedido a ARCA: se anota ANTES de pedir el CAE, para poder consultarlo si se corta la conexión
+  number      Int?
+  status      String   @default("pending") // pending | authorized | rejected
+  cae         String?
+  caeExpires  String? // aaaammdd
+  date        String // aaaammdd
+  total       Float
+  net         Float
+  iva         Float    @default(0)
+  // cliente (99 y "0" = consumidor final sin identificar)
+  docType          Int    @default(99)
+  docNumber        String @default("0")
+  ivaCondition     Int    @default(5)
+  // en una nota de crédito, el comprobante que anula
+  creditOfId  String?
+  messages    String[] @default([]) // avisos o motivos de rechazo de ARCA
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  @@unique([env, cuit, pointOfSale, type, number])
+  @@index([tenantId, createdAt])
+  @@index([saleId])
+  @@map("invoices")
 }

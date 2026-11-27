@@ -21,6 +21,7 @@ export type Feature =
   | 'commission' // informativa
   | 'reservations' // informativa
   | 'logs' // informativa: el historial vive en el navegador, así que solo lo bloquea la app
+  | 'invoicing' // Facturación electrónica (ARCA)
   | 'hotels'; // informativa
 
 // Planes con salón, de menor a mayor (la escalera). Los precios se definen aparte.
@@ -44,7 +45,7 @@ export const PLAN_LABELS: Record<PlanKey, string> = {
 // Lo que suma cada plan de la escalera respecto del anterior
 const PLAN_ADDS: Record<LadderPlan, Feature[]> = {
   basic: ['tables'],
-  pro: ['counter_sales', 'kitchen_bar_split', 'inventory', 'qr_ordering', 'online_store', 'modifiers', 'advanced_reports', 'commission', 'reservations', 'logs'],
+  pro: ['counter_sales', 'kitchen_bar_split', 'inventory', 'qr_ordering', 'online_store', 'modifiers', 'advanced_reports', 'commission', 'reservations', 'logs', 'invoicing'],
   benefits: ['hotels'],
 };
 
@@ -75,6 +76,7 @@ export const FEATURE_LABELS: Record<Feature, string> = {
   commission: 'Comisión de mozos',
   reservations: 'Reservas de mesa',
   logs: 'Historial de acciones (Logs)',
+  invoicing: 'Facturación electrónica (ARCA)',
   hotels: 'Hoteles aliados y vouchers',
 };
 

@@ -25,6 +25,7 @@ import { AnnouncementsModule } from './announcements/announcements.module';
 import { OnboardingModule } from './onboarding/onboarding.module';
 import { ReservationsModule } from './reservations/reservations.module';
 import { DeliveryModule } from './delivery/delivery.module';
+import { FiscalModule } from './fiscal/fiscal.module';
 
 @Module({
   imports: [
@@ -54,6 +55,7 @@ import { DeliveryModule } from './delivery/delivery.module';
     OnboardingModule,
     ReservationsModule,
     DeliveryModule,
+    FiscalModule,
   ],
   controllers: [AppController],
   providers: [AppService],
