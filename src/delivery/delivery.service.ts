@@ -31,6 +31,7 @@ import {
 } from '../inventory/inventory.logic';
 import { publicImageUrl } from '../storage/object-storage';
 import { PAYMENT_METHODS } from '../sales/sales.service';
+import { InvoicesService } from '../fiscal/invoices.service';
 
 // ---- límites: cualquiera con el link puede pedir, así que se frena el abuso por conexión y por teléfono ----
 export const MAX_PENDING_PER_PHONE = 3; // pedidos de un mismo teléfono esperando respuesta
@@ -81,6 +82,7 @@ export class DeliveryService {
     private readonly prisma: PrismaService,
     private readonly qr: QrService,
     @Optional() private readonly realtime?: RealtimeService,
+    @Optional() private readonly invoices?: InvoicesService,
   ) {}
 
   // =====================================================================================
@@ -470,6 +472,8 @@ export class DeliveryService {
     });
 
     this.realtime?.notifyTenant(tenantId, ['delivery']);
+    // Si el negocio factura todas las ventas, esta también (sin hacer esperar a quien entrega)
+    void this.invoices?.autoEmit(tenantId, saleId);
     return { ok: true, saleId };
   }
 }

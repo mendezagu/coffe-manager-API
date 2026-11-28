@@ -1,7 +1,8 @@
 // Facturar una venta ya cobrada. La venta queda registrada aunque ARCA falle: el comprobante queda pendiente y se
 // puede reintentar sin riesgo de emitirlo dos veces.
-import { BadRequestException, Injectable, NotFoundException } from '@nestjs/common';
+import { BadRequestException, Injectable, NotFoundException, OnModuleDestroy, OnModuleInit } from '@nestjs/common';
 import { FiscalSettings, Invoice } from '@prisma/client';
+import { featuresOf } from '../plans/plans';
 import { PrismaService } from '../prisma/prisma.service';
 import { CBTE, DOC, IVA_RECEPTOR } from './arca/codes';
 import { issueVoucher } from './arca/issue';
@@ -15,11 +16,31 @@ export interface ReceiverInput {
   docType?: number;
   docNumber?: string;
   ivaCondition?: number;
+  // volver a facturar una venta cuya factura ya se anuló
+  again?: boolean;
 }
 
 const INVOICE_TYPES: number[] = [CBTE.FACTURA_A, CBTE.FACTURA_B, CBTE.FACTURA_C];
 const CREDIT_TYPES: number[] = [CBTE.NOTA_CREDITO_A, CBTE.NOTA_CREDITO_B, CBTE.NOTA_CREDITO_C];
 const PAGE_SIZE = 30;
+const DAY_MS = 24 * 3600_000;
+// Las pendientes se reintentan solas cada tanto, durante unos días; después quedan para hacerlo a mano
+export const RETRY_EVERY_MS = 5 * 60_000;
+const RETRY_FOR_MS = 5 * DAY_MS;
+const RETRY_BATCH = 20;
+// Hasta cuándo se ofrece facturar una venta que se cobró sin factura
+const UNBILLED_DAYS = 30;
+// Lo vendido, para mostrarlo y volver a imprimir el comprobante
+const SALE_FIELDS = {
+  tableName: true,
+  waiterName: true,
+  cashierName: true,
+  source: true,
+  takeaway: true,
+  totalAmount: true,
+  globalDiscountPct: true,
+  items: { select: { name: true, quantity: true, lineTotal: true, isPromo: true } },
+};
 type ArcaConfig = NonNullable<ArcaSetup['config']>;
 const LETTERS: Record<number, string> = { 1: 'A', 3: 'A', 6: 'B', 8: 'B', 11: 'C', 13: 'C' };
 
@@ -32,11 +53,71 @@ export function toReceiver(input?: ReceiverInput | null): Receiver {
 }
 
 @Injectable()
-export class InvoicesService {
+export class InvoicesService implements OnModuleInit, OnModuleDestroy {
   // dos pedidos sobre la misma venta (doble toque) se atienden de a uno
   private readonly running = new Map<string, Promise<unknown>>();
+  private timer?: NodeJS.Timeout;
+  private retrying = false;
 
   constructor(private readonly prisma: PrismaService, private readonly fiscal: FiscalService) {}
+
+  onModuleInit() {
+    this.timer = setInterval(() => void this.retryPending().catch(() => undefined), RETRY_EVERY_MS);
+    this.timer.unref?.(); // no mantiene vivo el proceso
+  }
+
+  onModuleDestroy() {
+    clearInterval(this.timer);
+  }
+
+  /** Vuelve a pedir las que quedaron pendientes. Las rechazadas no: primero hay que corregirlas. */
+  async retryPending(now = new Date()): Promise<number> {
+    const setup = this.fiscal.serverSetup();
+    if (!setup.config || this.retrying) return 0;
+    this.retrying = true;
+    try {
+      const rows = await this.prisma.invoice.findMany({
+        where: {
+          env: setup.env,
+          status: 'pending',
+          createdAt: { gt: new Date(now.getTime() - RETRY_FOR_MS) },
+          updatedAt: { lt: new Date(now.getTime() - RETRY_EVERY_MS) },
+        },
+        orderBy: { updatedAt: 'asc' },
+        take: RETRY_BATCH,
+        include: { tenant: { select: { plan: true, addons: true } } },
+      });
+      let tried = 0;
+      for (const row of rows) {
+        if (!featuresOf(row.tenant).includes('invoicing')) continue;
+        try {
+          if (row.creditOfId) await this.creditNote(row.tenantId, row.creditOfId);
+          else if (row.saleId) await this.emit(row.tenantId, row.saleId);
+          else continue;
+          tried++;
+        } catch {
+          // falta algo en la configuración del negocio: pasa al final de la fila para no tapar a las demás
+          await this.prisma.invoice.update({ where: { id: row.id }, data: { updatedAt: new Date() } });
+        }
+      }
+      return tried;
+    } finally {
+      this.retrying = false;
+    }
+  }
+
+  /** Factura sola una venta si el negocio factura todas (ventas que no pasan por la caja, como los envíos). */
+  async autoEmit(tenantId: string, saleId: string): Promise<void> {
+    try {
+      const tenant = await this.prisma.tenant.findUnique({ where: { id: tenantId }, select: { plan: true, addons: true } });
+      if (!tenant || !featuresOf(tenant).includes('invoicing')) return;
+      const status = await this.status(tenantId);
+      if (!status.active || status.mode !== 'always') return;
+      await this.emit(tenantId, saleId);
+    } catch {
+      // la venta ya está registrada: queda en "Sin facturar" o pendiente de reintento
+    }
+  }
 
   /** ¿Se puede facturar? Si no, por qué. */
   async status(tenantId: string) {
@@ -60,8 +141,34 @@ export class InvoicesService {
   /** Comprobante de una venta, o null si no se pidió. */
   async forSale(tenantId: string, saleId: string) {
     const env = this.fiscal.serverSetup().env;
-    const row = await this.prisma.invoice.findFirst({ where: { tenantId, saleId, env, type: { in: INVOICE_TYPES } }, orderBy: { createdAt: 'desc' } });
+    const row = await this.latest(tenantId, saleId, env);
     return row ? this.view(tenantId, row) : null;
+  }
+
+  private latest(tenantId: string, saleId: string, env: string) {
+    return this.prisma.invoice.findFirst({ where: { tenantId, saleId, env, type: { in: INVOICE_TYPES } }, orderBy: { seq: 'desc' } });
+  }
+
+  /** Ventas recientes que se cobraron sin factura. */
+  async unbilled(tenantId: string, before?: string) {
+    const env = this.fiscal.serverSetup().env;
+    const rows = await this.prisma.sale.findMany({
+      where: {
+        tenantId,
+        totalAmount: { gt: 0 },
+        date: { gte: new Date(Date.now() - UNBILLED_DAYS * DAY_MS), ...(before ? { lt: new Date(before) } : {}) },
+        invoices: { none: { env, type: { in: INVOICE_TYPES } } },
+      },
+      orderBy: { date: 'desc' },
+      take: PAGE_SIZE + 1,
+      select: { id: true, date: true, ...SALE_FIELDS },
+    });
+    const page = rows.slice(0, PAGE_SIZE);
+    return {
+      items: page.map(({ id, date, ...sale }) => ({ saleId: id, date, sale })),
+      next: rows.length > PAGE_SIZE ? page[page.length - 1].date.toISOString() : null,
+      days: UNBILLED_DAYS,
+    };
   }
 
   /** Comprobantes emitidos o sin terminar, del más nuevo al más viejo. */
@@ -75,21 +182,7 @@ export class InvoicesService {
       },
       orderBy: { createdAt: 'desc' },
       take: PAGE_SIZE + 1,
-      // lo vendido, para poder volver a imprimir el comprobante
-      include: {
-        sale: {
-          select: {
-            tableName: true,
-            waiterName: true,
-            cashierName: true,
-            source: true,
-            takeaway: true,
-            totalAmount: true,
-            globalDiscountPct: true,
-            items: { select: { name: true, quantity: true, lineTotal: true, isPromo: true } },
-          },
-        },
-      },
+      include: { sale: { select: SALE_FIELDS } },
     });
     const page = rows.slice(0, PAGE_SIZE);
 
@@ -98,6 +191,9 @@ export class InvoicesService {
     const originalIds = page.map((r) => r.creditOfId).filter((id): id is string => !!id);
     const originals = originalIds.length ? await this.prisma.invoice.findMany({ where: { tenantId, id: { in: originalIds } } }) : [];
     const settings = await this.prisma.fiscalSettings.findUnique({ where: { tenantId } });
+    // todas las facturas de esas ventas: solo la última anulada se puede volver a facturar
+    const saleIds = page.map((r) => r.saleId).filter((id): id is string => !!id);
+    const siblings = saleIds.length ? await this.prisma.invoice.findMany({ where: { tenantId, env, saleId: { in: saleIds }, type: { in: INVOICE_TYPES } } }) : [];
 
     const items = page.map((row) => {
       const credit = credits.find((c) => c.creditOfId === row.id);
@@ -106,6 +202,11 @@ export class InvoicesService {
         ...this.format(row, settings),
         createdAt: row.createdAt,
         saleId: row.saleId,
+        reissuable:
+          INVOICE_TYPES.includes(row.type) &&
+          !!row.saleId &&
+          credit?.status === 'authorized' &&
+          !siblings.some((o) => o.saleId === row.saleId && o.seq > row.seq),
         creditNote: credit ? { id: credit.id, status: credit.status, pointOfSale: credit.pointOfSale, number: credit.number } : null,
         creditOf: original ? { id: original.id, letter: LETTERS[original.type] ?? '', pointOfSale: original.pointOfSale, number: original.number } : null,
         sale: row.sale,
@@ -155,8 +256,15 @@ export class InvoicesService {
     if (!sale) throw new NotFoundException('Venta no encontrada');
 
     const { env } = config;
-    let row = await this.prisma.invoice.findFirst({ where: { tenantId, saleId, env, type: { in: INVOICE_TYPES } }, orderBy: { createdAt: 'desc' } });
-    if (row?.status === 'authorized') return this.view(tenantId, row);
+    let row = await this.latest(tenantId, saleId, env);
+    let seq = row?.seq ?? 0;
+    if (row?.status === 'authorized') {
+      // Ya está facturada. Solo se emite otra si lo piden y la anterior se anuló
+      const annulled = input?.again && (await this.prisma.invoice.findFirst({ where: { tenantId, env, creditOfId: row.id, status: 'authorized' } }));
+      if (!annulled) return this.view(tenantId, row);
+      row = null;
+      seq += 1;
+    }
     const known = row && (await this.recover(row, config));
     if (known) return this.view(tenantId, known);
 
@@ -167,7 +275,7 @@ export class InvoicesService {
     const data = this.draft(env, settings.cuit, settings.pointOfSale, voucher);
     row = row
       ? await this.prisma.invoice.update({ where: { id: row.id }, data })
-      : await this.prisma.invoice.create({ data: { tenantId, saleId, ...data } });
+      : await this.prisma.invoice.create({ data: { tenantId, saleId, seq, ...data } });
     return this.view(tenantId, await this.send(row, voucher, config));
   }
 
@@ -199,7 +307,7 @@ export class InvoicesService {
     const data = this.draft(env, settings.cuit, settings.pointOfSale, voucher);
     row = row
       ? await this.prisma.invoice.update({ where: { id: row.id }, data })
-      : await this.prisma.invoice.create({ data: { tenantId, saleId: original.saleId, creditOfId: original.id, ...data } });
+      : await this.prisma.invoice.create({ data: { tenantId, saleId: original.saleId, creditOfId: original.id, seq: original.seq, ...data } });
     return this.view(tenantId, await this.send(row, voucher, config));
   }
 

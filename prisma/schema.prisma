@@ -1101,13 +1101,15 @@ model Invoice {
   ivaCondition     Int    @default(5)
   // en una nota de crédito, el comprobante que anula
   creditOfId  String?
+  // 0 la primera factura de la venta; 1, 2… las que se emiten después de anular la anterior
+  seq         Int      @default(0)
   messages    String[] @default([]) // avisos o motivos de rechazo de ARCA
   createdAt   DateTime @default(now())
   updatedAt   DateTime @updatedAt
 
   @@unique([env, cuit, pointOfSale, type, number])
-  // una venta no se factura dos veces
-  @@unique([saleId, env, type])
+  // una venta no se factura dos veces: solo se vuelve a facturar (seq siguiente) si la anterior se anuló
+  @@unique([saleId, env, type, seq])
   @@index([tenantId, createdAt])
   @@map("invoices")
 }

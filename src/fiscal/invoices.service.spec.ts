@@ -30,7 +30,13 @@ function fakeDb(settings: any = READY) {
   ];
   const matches = (row: any, where: any) =>
     Object.entries(where).every(([k, v]: [string, any]) => {
-      if (v && typeof v === 'object') return 'in' in v ? v.in.includes(row[k]) : 'not' in v ? row[k] !== v.not : false;
+      if (v && typeof v === 'object') {
+        if ('in' in v) return v.in.includes(row[k]);
+        if ('not' in v) return row[k] !== v.not;
+        if ('gt' in v) return row[k] > v.gt;
+        if ('lt' in v) return row[k] < v.lt;
+        return false;
+      }
       return row[k] === v;
     });
   const checkUnique = (row: any) => {
@@ -41,9 +47,10 @@ function fakeDb(settings: any = READY) {
     invoices,
     fiscalSettings: { findUnique: async () => settings, findUniqueOrThrow: async () => settings },
     sale: { findFirst: async ({ where }) => sales.find((s) => matches(s, where)) ?? null },
+    tenant: { findUnique: async () => ({ plan: 'pro', addons: [] }) },
     invoice: {
       findFirst: async ({ where }) => {
-        const r = [...invoices].reverse().find((i) => matches(i, where));
+        const r = [...invoices].sort((a, b) => b.seq - a.seq).find((i) => matches(i, where));
         return r ? { ...r } : null;
       },
       findMany: async ({ where, take }) =>
@@ -53,8 +60,18 @@ function fakeDb(settings: any = READY) {
           .slice(0, take),
       count: async ({ where }) => invoices.filter((i) => matches(i, where)).length,
       create: async ({ data }) => {
-        if (invoices.some((i) => i.saleId === data.saleId && i.type === data.type)) throw new Error('venta repetida');
-        const row = { id: `i${invoices.length + 1}`, cae: null, caeExpires: null, creditOfId: null, createdAt: new Date(2026, 10, 27, 0, invoices.length), ...data };
+        if (invoices.some((i) => i.saleId === data.saleId && i.type === data.type && i.seq === (data.seq ?? 0))) throw new Error('venta repetida');
+        const row = {
+          id: `i${invoices.length + 1}`,
+          cae: null,
+          caeExpires: null,
+          creditOfId: null,
+          seq: 0,
+          createdAt: new Date(),
+          updatedAt: new Date(),
+          tenant: { plan: 'pro', addons: [] },
+          ...data,
+        };
         invoices.push(row);
         return { ...row };
       },
@@ -208,5 +225,78 @@ describe('Anular con nota de crédito', () => {
     expect(list.items.find((i) => i.id === first.id)?.creditNote).toMatchObject({ status: 'pending' });
     expect(list.items.find((i) => i.credit)?.creditOf).toMatchObject({ id: first.id, number: 1 });
     expect((await invoices.list('a', { filter: 'unfinished' })).items).toHaveLength(1);
+  });
+});
+
+describe('Volver a facturar', () => {
+  it('solo después de anular, y una sola vez aunque se pida dos', async () => {
+    const { invoices, arca, db } = build();
+    const first = await invoices.emit('a', 's1');
+    // sin anular, pedirlo de nuevo devuelve la misma
+    await expect(invoices.emit('a', 's1', { again: true })).resolves.toMatchObject({ id: first.id });
+    await invoices.creditNote('a', first.id);
+    // anulada pero sin pedirlo expresamente (un reintento viejo): no se emite otra
+    await expect(invoices.emit('a', 's1')).resolves.toMatchObject({ id: first.id });
+
+    const dni = { docType: 96, docNumber: '30123456', again: true };
+    const [a, b] = await Promise.all([invoices.emit('a', 's1', dni), invoices.emit('a', 's1', dni)]);
+    expect(a).toMatchObject({ status: 'authorized', docType: 96, number: 3 });
+    expect(b.id).toBe(a.id);
+    expect(arca.authorize).toHaveBeenCalledTimes(3);
+
+    const list = await invoices.list('a');
+    expect(list.items.find((i) => i.id === first.id)?.reissuable).toBe(false);
+    // la nueva también se puede anular y volver a emitir
+    await invoices.creditNote('a', a.id);
+    expect((await invoices.list('a')).items.find((i) => i.id === a.id)?.reissuable).toBe(true);
+    expect(db.invoices.filter((i) => i.creditOfId).map((i) => i.seq)).toEqual([0, 1]);
+  });
+});
+
+describe('Reintento automático', () => {
+  const later = () => new Date(Date.now() + 10 * 60_000);
+
+  it('emite sola las pendientes pasado un rato, y no toca las rechazadas', async () => {
+    const { invoices, arca, db } = build();
+    arca.fail = 'before';
+    await invoices.emit('a', 's1');
+    arca.fail = 'reject';
+    await invoices.emit('a', 's2');
+    arca.fail = null;
+    await expect(invoices.retryPending()).resolves.toBe(0); // recién falló: todavía no
+    await expect(invoices.retryPending(later())).resolves.toBe(1);
+    expect(db.invoices.map((i) => i.status)).toEqual(['authorized', 'rejected']);
+  });
+
+  it('también termina una anulación que había quedado pendiente', async () => {
+    const { invoices, arca, db } = build();
+    const first = await invoices.emit('a', 's1');
+    arca.fail = 'before';
+    await invoices.creditNote('a', first.id);
+    arca.fail = null;
+    await invoices.retryPending(later());
+    expect(db.invoices.map((i) => [i.type, i.status])).toEqual([
+      [11, 'authorized'],
+      [13, 'authorized'],
+    ]);
+  });
+
+  it('deja de insistir pasados los días', async () => {
+    const { invoices, arca } = build();
+    arca.fail = 'before';
+    await invoices.emit('a', 's1');
+    await expect(invoices.retryPending(new Date(Date.now() + 6 * 24 * 3600_000))).resolves.toBe(0);
+  });
+});
+
+describe('Facturar sola (envíos)', () => {
+  it('solo si el negocio factura todas', async () => {
+    const asked = build();
+    await asked.invoices.autoEmit('a', 's1');
+    expect(asked.db.invoices).toHaveLength(0);
+    const always = build(fakeDb({ ...READY, invoiceMode: 'always' }));
+    await always.invoices.autoEmit('a', 's1');
+    expect(always.db.invoices[0]).toMatchObject({ saleId: 's1', status: 'authorized' });
+    await expect(always.invoices.autoEmit('a', 'no-existe')).resolves.toBeUndefined();
   });
 });
