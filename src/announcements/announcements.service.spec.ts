@@ -116,7 +116,9 @@ describe('Novedades de la plataforma', () => {
     await expect(service.uploadImage('image/gif', Buffer.alloc(15 * 1024 * 1024 + 1))).rejects.toThrow(BadRequestException);
     const gif = await service.uploadImage('image/gif', Buffer.alloc(10 * 1024 * 1024, 1));
     expect(gif.key).toMatch(/^platform\/announcements\/[0-9a-f]{16}\.gif$/);
-    await expect(service.create({ title: 'x', body: 'x', imageKeys: [gif.key] })).resolves.toBeDefined();
+    const withGif = await service.create({ title: 'x', body: 'x', imageKeys: [gif.key] });
+    await service.remove(withGif.id);
+    expect(storage.delete).toHaveBeenCalledWith(gif.key);
     const one = await service.uploadImage('image/webp', Buffer.from('img1'));
     const two = await service.uploadImage('image/png', Buffer.from('img2'));
     expect(one.key).toMatch(/^platform\/announcements\/[0-9a-f]{16}\.webp$/);
