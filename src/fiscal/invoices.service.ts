@@ -1,13 +1,14 @@
 // Facturar una venta ya cobrada. La venta queda registrada aunque ARCA falle: el comprobante queda pendiente y se
 // puede reintentar sin riesgo de emitirlo dos veces.
 import { BadRequestException, Injectable, NotFoundException } from '@nestjs/common';
-import { Invoice } from '@prisma/client';
+import { FiscalSettings, Invoice } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
 import { CBTE, DOC, IVA_RECEPTOR } from './arca/codes';
 import { issueVoucher } from './arca/issue';
 import { qrUrl } from './arca/qr';
 import { ArcaError } from './arca/soap';
-import { buildVoucher, FINAL_CONSUMER, IssuerCondition, Receiver, Voucher } from './arca/voucher';
+import { buildVoucher, FINAL_CONSUMER, IssuerCondition, Receiver, Voucher, VoucherInput } from './arca/voucher';
+import { ArcaSetup } from './arca.config';
 import { FiscalService } from './fiscal.service';
 
 export interface ReceiverInput {
@@ -16,8 +17,10 @@ export interface ReceiverInput {
   ivaCondition?: number;
 }
 
-// Facturas (no notas de crédito)
 const INVOICE_TYPES: number[] = [CBTE.FACTURA_A, CBTE.FACTURA_B, CBTE.FACTURA_C];
+const CREDIT_TYPES: number[] = [CBTE.NOTA_CREDITO_A, CBTE.NOTA_CREDITO_B, CBTE.NOTA_CREDITO_C];
+const PAGE_SIZE = 30;
+type ArcaConfig = NonNullable<ArcaSetup['config']>;
 const LETTERS: Record<number, string> = { 1: 'A', 3: 'A', 6: 'B', 8: 'B', 11: 'C', 13: 'C' };
 
 /** Datos del cliente tal como los pide ARCA; sin datos, consumidor final sin identificar. */
@@ -61,26 +64,92 @@ export class InvoicesService {
     return row ? this.view(tenantId, row) : null;
   }
 
+  /** Comprobantes emitidos o sin terminar, del más nuevo al más viejo. */
+  async list(tenantId: string, query: { filter?: 'all' | 'unfinished'; before?: string } = {}) {
+    const env = this.fiscal.serverSetup().env;
+    const unfinishedWhere = { tenantId, env, status: { not: 'authorized' } };
+    const rows = await this.prisma.invoice.findMany({
+      where: {
+        ...(query.filter === 'unfinished' ? unfinishedWhere : { tenantId, env }),
+        ...(query.before ? { createdAt: { lt: new Date(query.before) } } : {}),
+      },
+      orderBy: { createdAt: 'desc' },
+      take: PAGE_SIZE + 1,
+      // lo vendido, para poder volver a imprimir el comprobante
+      include: {
+        sale: {
+          select: {
+            tableName: true,
+            waiterName: true,
+            cashierName: true,
+            source: true,
+            takeaway: true,
+            totalAmount: true,
+            globalDiscountPct: true,
+            items: { select: { name: true, quantity: true, lineTotal: true, isPromo: true } },
+          },
+        },
+      },
+    });
+    const page = rows.slice(0, PAGE_SIZE);
+
+    // Cada factura con su nota de crédito, y cada nota con la factura que anula
+    const credits = await this.prisma.invoice.findMany({ where: { tenantId, env, creditOfId: { in: page.map((r) => r.id) } } });
+    const originalIds = page.map((r) => r.creditOfId).filter((id): id is string => !!id);
+    const originals = originalIds.length ? await this.prisma.invoice.findMany({ where: { tenantId, id: { in: originalIds } } }) : [];
+    const settings = await this.prisma.fiscalSettings.findUnique({ where: { tenantId } });
+
+    const items = page.map((row) => {
+      const credit = credits.find((c) => c.creditOfId === row.id);
+      const original = originals.find((o) => o.id === row.creditOfId);
+      return {
+        ...this.format(row, settings),
+        createdAt: row.createdAt,
+        saleId: row.saleId,
+        creditNote: credit ? { id: credit.id, status: credit.status, pointOfSale: credit.pointOfSale, number: credit.number } : null,
+        creditOf: original ? { id: original.id, letter: LETTERS[original.type] ?? '', pointOfSale: original.pointOfSale, number: original.number } : null,
+        sale: row.sale,
+      };
+    });
+    return {
+      items,
+      next: rows.length > PAGE_SIZE ? page[page.length - 1].createdAt.toISOString() : null,
+      unfinished: await this.prisma.invoice.count({ where: unfinishedWhere }),
+    };
+  }
+
   /** Emite la factura de una venta (o reintenta la que quedó pendiente o rechazada). */
   emit(tenantId: string, saleId: string, input?: ReceiverInput) {
-    const run = (this.running.get(saleId) ?? Promise.resolve()).then(
-      () => this.process(tenantId, saleId, input),
-      () => this.process(tenantId, saleId, input),
-    );
+    return this.oneAtATime(saleId, () => this.process(tenantId, saleId, input));
+  }
+
+  /** Anula una factura autorizada con una nota de crédito por el total (o reintenta la que quedó sin terminar). */
+  creditNote(tenantId: string, invoiceId: string) {
+    return this.oneAtATime(`nc:${invoiceId}`, () => this.processCredit(tenantId, invoiceId));
+  }
+
+  private oneAtATime<T>(key: string, task: () => Promise<T>): Promise<T> {
+    const run = (this.running.get(key) ?? Promise.resolve()).then(task, task);
     const tail = run.then(
       () => undefined,
       () => undefined,
     );
-    this.running.set(saleId, tail);
-    void tail.then(() => this.running.get(saleId) === tail && this.running.delete(saleId));
+    this.running.set(key, tail);
+    void tail.then(() => this.running.get(key) === tail && this.running.delete(key));
     return run;
   }
 
-  private async process(tenantId: string, saleId: string, input?: ReceiverInput) {
+  /** Configuración necesaria para emitir; si falta algo, se corta acá. */
+  private async ready(tenantId: string) {
     const status = await this.status(tenantId);
     if (!status.active) throw new BadRequestException(status.reason);
-    const config = this.fiscal.serverSetup().config as NonNullable<ReturnType<FiscalService['serverSetup']>['config']>;
+    const config = this.fiscal.serverSetup().config as ArcaConfig;
     const settings = await this.prisma.fiscalSettings.findUniqueOrThrow({ where: { tenantId } });
+    return { config, settings };
+  }
+
+  private async process(tenantId: string, saleId: string, input?: ReceiverInput) {
+    const { config, settings } = await this.ready(tenantId);
 
     const sale = await this.prisma.sale.findFirst({ where: { id: saleId, tenantId }, select: { id: true, totalAmount: true } });
     if (!sale) throw new NotFoundException('Venta no encontrada');
@@ -88,37 +157,65 @@ export class InvoicesService {
     const { env } = config;
     let row = await this.prisma.invoice.findFirst({ where: { tenantId, saleId, env, type: { in: INVOICE_TYPES } }, orderBy: { createdAt: 'desc' } });
     if (row?.status === 'authorized') return this.view(tenantId, row);
-
-    const wsfe = this.fiscal.service(settings.cuit);
-
-    // El intento anterior quedó sin respuesta: antes que nada se pregunta si ARCA lo autorizó
-    if (row?.status === 'pending' && row.number) {
-      try {
-        const found = await wsfe.find(row.pointOfSale, row.type, row.number);
-        const same = found && Math.abs(found.total - row.total) < 0.005 && found.docType === row.docType && Number(found.docNumber) === Number(row.docNumber);
-        if (found?.cae && same) {
-          row = await this.prisma.invoice.update({ where: { id: row.id }, data: { status: 'authorized', cae: found.cae, caeExpires: found.caeExpires, date: found.date || row.date, messages: [] } });
-          return this.view(tenantId, row);
-        }
-      } catch (error) {
-        row = await this.prisma.invoice.update({ where: { id: row.id }, data: { messages: [this.fiscal.explain(error, config.representativeCuit)] } });
-        return this.view(tenantId, row);
-      }
-    }
+    const known = row && (await this.recover(row, config));
+    if (known) return this.view(tenantId, known);
 
     const receiver = input?.docType ? toReceiver(input) : row ? toReceiver(row) : FINAL_CONSUMER;
-    let voucher: Voucher;
-    try {
-      // El importe es lo vendido (la propina no se factura)
-      voucher = buildVoucher({ issuer: settings.condition as IssuerCondition, receiver, lines: [{ amount: sale.totalAmount }], date: new Date() });
-    } catch (error) {
-      throw new BadRequestException(error instanceof ArcaError ? error.message : 'No se puede facturar esta venta');
+    // El importe es lo vendido (la propina no se factura)
+    const voucher = this.build({ issuer: settings.condition as IssuerCondition, receiver, lines: [{ amount: sale.totalAmount }], date: new Date() });
+
+    const data = this.draft(env, settings.cuit, settings.pointOfSale, voucher);
+    row = row
+      ? await this.prisma.invoice.update({ where: { id: row.id }, data })
+      : await this.prisma.invoice.create({ data: { tenantId, saleId, ...data } });
+    return this.view(tenantId, await this.send(row, voucher, config));
+  }
+
+  private async processCredit(tenantId: string, invoiceId: string) {
+    const { config, settings } = await this.ready(tenantId);
+    const { env } = config;
+
+    const original = await this.prisma.invoice.findFirst({ where: { id: invoiceId, tenantId, env, type: { in: INVOICE_TYPES } } });
+    if (!original) throw new NotFoundException('Factura no encontrada');
+    if (original.status !== 'authorized' || !original.number) throw new BadRequestException('Solo se puede anular una factura autorizada');
+    if (original.cuit !== settings.cuit) {
+      throw new BadRequestException(`Esa factura se emitió con el CUIT ${original.cuit}: para anularla tiene que estar cargado ese CUIT`);
     }
 
-    const pointOfSale = settings.pointOfSale;
-    const data = {
+    let row = await this.prisma.invoice.findFirst({ where: { tenantId, env, creditOfId: original.id } });
+    if (row?.status === 'authorized') return this.view(tenantId, row);
+    const known = row && (await this.recover(row, config));
+    if (known) return this.view(tenantId, known);
+
+    // Misma letra, cliente e importe que la factura que anula
+    const voucher = this.build({
+      issuer: original.type === CBTE.FACTURA_C ? 'monotributo' : 'responsable_inscripto',
+      receiver: { docType: original.docType, docNumber: original.docNumber, ivaCondition: original.ivaCondition },
+      lines: [{ amount: original.total }],
+      date: new Date(),
+      creditOf: { type: original.type, pointOfSale: original.pointOfSale, number: original.number, date: original.date },
+    });
+
+    const data = this.draft(env, settings.cuit, settings.pointOfSale, voucher);
+    row = row
+      ? await this.prisma.invoice.update({ where: { id: row.id }, data })
+      : await this.prisma.invoice.create({ data: { tenantId, saleId: original.saleId, creditOfId: original.id, ...data } });
+    return this.view(tenantId, await this.send(row, voucher, config));
+  }
+
+  private build(input: VoucherInput): Voucher {
+    try {
+      return buildVoucher(input);
+    } catch (error) {
+      throw new BadRequestException(error instanceof ArcaError ? error.message : 'No se puede emitir este comprobante');
+    }
+  }
+
+  // El comprobante tal como se guarda antes de pedir el CAE
+  private draft(env: string, cuit: string, pointOfSale: number, voucher: Voucher) {
+    return {
       env,
-      cuit: settings.cuit,
+      cuit,
       pointOfSale,
       type: voucher.type,
       number: null,
@@ -127,32 +224,51 @@ export class InvoicesService {
       total: voucher.total,
       net: voucher.net,
       iva: voucher.iva,
-      docType: receiver.docType,
-      docNumber: receiver.docNumber,
-      ivaCondition: receiver.ivaCondition,
+      docType: voucher.receiver.docType,
+      docNumber: voucher.receiver.docNumber,
+      ivaCondition: voucher.receiver.ivaCondition,
       messages: [] as string[],
     };
-    row = row
-      ? await this.prisma.invoice.update({ where: { id: row.id }, data })
-      : await this.prisma.invoice.create({ data: { tenantId, saleId, ...data } });
-    const id = row.id;
+  }
 
+  /**
+   * El intento anterior quedó sin respuesta: antes que nada se pregunta si ARCA lo autorizó. Devuelve el comprobante
+   * si no hay que volver a pedirlo (ya estaba autorizado, o no se pudo consultar), o null si se puede reintentar.
+   */
+  private async recover(row: Invoice, config: ArcaConfig): Promise<Invoice | null> {
+    if (row.status !== 'pending' || !row.number) return null;
     try {
-      const result = await issueVoucher(wsfe, {
-        key: `${env}:${settings.cuit}`,
+      const found = await this.fiscal.service(row.cuit).find(row.pointOfSale, row.type, row.number);
+      const same = found && Math.abs(found.total - row.total) < 0.005 && found.docType === row.docType && Number(found.docNumber) === Number(row.docNumber);
+      if (!found?.cae || !same) return null;
+      return await this.prisma.invoice.update({
+        where: { id: row.id },
+        data: { status: 'authorized', cae: found.cae, caeExpires: found.caeExpires, date: found.date || row.date, messages: [] },
+      });
+    } catch (error) {
+      return this.prisma.invoice.update({ where: { id: row.id }, data: { messages: [this.fiscal.explain(error, config.representativeCuit)] } });
+    }
+  }
+
+  /** Pide el CAE y guarda cómo salió. */
+  private async send(row: Invoice, voucher: Voucher, config: ArcaConfig): Promise<Invoice> {
+    const { id, env, cuit, pointOfSale } = row;
+    try {
+      const result = await issueVoucher(this.fiscal.service(cuit), {
+        key: `${env}:${cuit}`,
         pointOfSale,
         voucher,
         onNumber: async (number) => {
           // Si otro comprobante sin autorizar tenía anotado este número, no llegó a ARCA: lo suelta
           await this.prisma.invoice.updateMany({
-            where: { env, cuit: settings.cuit, pointOfSale, type: voucher.type, number, status: { not: 'authorized' }, id: { not: id } },
+            where: { env, cuit, pointOfSale, type: voucher.type, number, status: { not: 'authorized' }, id: { not: id } },
             data: { number: null },
           });
           await this.prisma.invoice.update({ where: { id }, data: { number } });
         },
       });
       const messages = result.messages.map((m) => `${m.code}: ${m.message}`);
-      row = await this.prisma.invoice.update({
+      return await this.prisma.invoice.update({
         where: { id },
         data: result.approved
           ? { status: 'authorized', number: result.number, cae: result.cae, caeExpires: result.caeExpires, messages }
@@ -161,16 +277,18 @@ export class InvoicesService {
     } catch (error) {
       // Sin respuesta: se conserva el número para consultarlo en el reintento. Con un error claro, no se consumió.
       const uncertain = error instanceof ArcaError && error.uncertain;
-      row = await this.prisma.invoice.update({
+      return this.prisma.invoice.update({
         where: { id },
         data: { status: 'pending', messages: [this.fiscal.explain(error, config.representativeCuit)], ...(uncertain ? {} : { number: null }) },
       });
     }
-    return this.view(tenantId, row);
   }
 
   private async view(tenantId: string, row: Invoice) {
-    const settings = await this.prisma.fiscalSettings.findUnique({ where: { tenantId } });
+    return this.format(row, await this.prisma.fiscalSettings.findUnique({ where: { tenantId } }));
+  }
+
+  private format(row: Invoice, settings: FiscalSettings | null) {
     const authorized = row.status === 'authorized' && !!row.cae && !!row.number;
     return {
       id: row.id,
@@ -178,6 +296,7 @@ export class InvoicesService {
       env: row.env,
       letter: LETTERS[row.type] ?? '',
       type: row.type,
+      credit: CREDIT_TYPES.includes(row.type),
       pointOfSale: row.pointOfSale,
       number: authorized ? row.number : null,
       cae: row.cae,

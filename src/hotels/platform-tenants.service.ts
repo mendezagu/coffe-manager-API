@@ -1,4 +1,4 @@
-import { BadRequestException, Injectable, NotFoundException } from '@nestjs/common';
+import { BadRequestException, ConflictException, Injectable, NotFoundException } from '@nestjs/common';
 import { Role } from '@prisma/client';
 import * as bcrypt from 'bcryptjs';
 import { ADDON_FEATURES, Feature, PLAN_FEATURES, SALES_MODES, featuresOf } from '../plans/plans';
@@ -47,6 +47,7 @@ export class PlatformTenantsService {
         logoUrl: true,
         users: { where: { role: Role.ADMIN }, orderBy: { createdAt: 'asc' }, select: { name: true, email: true, active: true } },
         _count: { select: { users: true, hotelPartners: true } },
+        fiscal: { select: { cuit: true, legalName: true, condition: true, pointOfSale: true, approvedCuit: true, lastCheckOk: true, lastCheckAt: true } },
       },
     });
     return tenants.map((t) => ({
@@ -75,6 +76,18 @@ export class PlatformTenantsService {
         hasLogo: !!t.logoUrl,
       },
       admins: t.users.map((u) => ({ name: u.name, email: u.email, active: u.active })),
+      // facturación electrónica: lo que hay que mirar antes de aprobar el CUIT
+      fiscal: t.fiscal?.cuit
+        ? {
+            cuit: t.fiscal.cuit,
+            legalName: t.fiscal.legalName,
+            condition: t.fiscal.condition,
+            pointOfSale: t.fiscal.pointOfSale,
+            approved: t.fiscal.approvedCuit === t.fiscal.cuit,
+            lastCheckOk: t.fiscal.lastCheckOk,
+            lastCheckAt: t.fiscal.lastCheckAt,
+          }
+        : null,
     }));
   }
 
@@ -96,6 +109,17 @@ export class PlatformTenantsService {
       data: { plan, addons: addons === undefined ? undefined : [...new Set(addons)], salesMode },
       select: { id: true, name: true, plan: true, addons: true, salesMode: true },
     });
+  }
+
+  // Aprueba (o quita) el CUIT con el que un restaurante factura de verdad. Se manda el CUIT que se revisó: si el
+  // restaurante lo cambió mientras tanto, no se aprueba otro por error.
+  async approveFiscalCuit(id: string, input: { cuit: string; approved: boolean }) {
+    const { count } = await this.prisma.fiscalSettings.updateMany({
+      where: { tenantId: id, cuit: input.cuit },
+      data: { approvedCuit: input.approved ? input.cuit : '' },
+    });
+    if (!count) throw new ConflictException('Ese ya no es el CUIT del restaurante. Volvé a cargar la pantalla y revisalo.');
+    return { cuit: input.cuit, approved: input.approved };
   }
 
   async setPlan(id: string, plan: string) {

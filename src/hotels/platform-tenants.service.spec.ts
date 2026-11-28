@@ -24,6 +24,25 @@ const row = (over: Record<string, unknown> = {}) => ({
   ...over,
 });
 
+describe('PlatformTenantsService.approveFiscalCuit', () => {
+  const build = (count: number) => {
+    const updateMany = jest.fn(async () => ({ count }));
+    return { updateMany, service: new PlatformTenantsService({ fiscalSettings: { updateMany } } as unknown as PrismaService) };
+  };
+
+  it('aprueba o quita solo el CUIT que se revisó', async () => {
+    const { service, updateMany } = build(1);
+    await service.approveFiscalCuit('t1', { cuit: '20000000001', approved: true });
+    expect(updateMany).toHaveBeenLastCalledWith({ where: { tenantId: 't1', cuit: '20000000001' }, data: { approvedCuit: '20000000001' } });
+    await service.approveFiscalCuit('t1', { cuit: '20000000001', approved: false });
+    expect(updateMany).toHaveBeenLastCalledWith({ where: { tenantId: 't1', cuit: '20000000001' }, data: { approvedCuit: '' } });
+  });
+
+  it('si el restaurante cambió el CUIT no aprueba nada', async () => {
+    await expect(build(0).service.approveFiscalCuit('t1', { cuit: '20000000001', approved: true })).rejects.toThrow('ya no es el CUIT');
+  });
+});
+
 describe('PlatformTenantsService.list', () => {
   const build = (rows: unknown[]) => {
     const findMany = jest.fn(async () => rows);

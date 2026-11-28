@@ -205,6 +205,11 @@ class TenantPlanDto {
   @IsOptional() @IsString() @MaxLength(20) salesMode?: string;
 }
 
+class FiscalApprovalDto {
+  @IsString() @Matches(/^\d{11}$/) cuit: string;
+  @IsBoolean() approved: boolean;
+}
+
 class HotelUserDto {
   @IsString() @MaxLength(200) email: string;
   @IsOptional() @IsString() @MaxLength(100) name?: string;
@@ -280,6 +285,12 @@ export class HotelsPlatformController {
   @Patch('tenants/:id')
   setTenantPlan(@Param('id') id: string, @Body() dto: TenantPlanDto) {
     return this.tenantsAdmin.update(id, dto);
+  }
+
+  // Habilita a un restaurante a facturar de verdad con ese CUIT
+  @Patch('tenants/:id/fiscal')
+  approveFiscalCuit(@Param('id') id: string, @Body() dto: FiscalApprovalDto) {
+    return this.tenantsAdmin.approveFiscalCuit(id, dto);
   }
 
   @Post('hotels/:id/users')

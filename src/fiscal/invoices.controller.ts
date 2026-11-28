@@ -1,6 +1,6 @@
-import { Body, Controller, Get, HttpCode, Param, Post } from '@nestjs/common';
+import { Body, Controller, Get, HttpCode, Param, Post, Query } from '@nestjs/common';
 import { Role } from '@prisma/client';
-import { IsIn, IsOptional, IsString, MaxLength } from 'class-validator';
+import { IsIn, IsISO8601, IsOptional, IsString, MaxLength } from 'class-validator';
 import { Roles } from '../auth/roles.decorator';
 import { TenantId } from '../auth/tenant.decorator';
 import { RequiresFeature } from '../plans/feature.guard';
@@ -14,12 +14,31 @@ class EmitDto {
   @IsOptional() @IsIn([1, 4, 5, 6]) ivaCondition?: number;
 }
 
+class ListDto {
+  @IsOptional() @IsIn(['all', 'unfinished']) filter?: 'all' | 'unfinished';
+  // para seguir viendo hacia atrás: la fecha que devolvió la página anterior
+  @IsOptional() @IsISO8601() before?: string;
+}
+
 // Quien puede cobrar puede facturar
 @Roles(Role.ADMIN, Role.CASHIER)
 @RequiresFeature('invoicing')
 @Controller('api/invoices')
 export class InvoicesController {
   constructor(private readonly invoices: InvoicesService) {}
+
+  @Get()
+  list(@TenantId() tenantId: string, @Query() query: ListDto) {
+    return this.invoices.list(tenantId, query);
+  }
+
+  // Anular es solo del administrador
+  @Roles(Role.ADMIN)
+  @Post(':id/credit-note')
+  @HttpCode(200)
+  creditNote(@TenantId() tenantId: string, @Param('id') id: string) {
+    return this.invoices.creditNote(tenantId, id);
+  }
 
   @Get('status')
   status(@TenantId() tenantId: string) {

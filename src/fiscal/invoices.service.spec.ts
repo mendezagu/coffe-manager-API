@@ -46,9 +46,15 @@ function fakeDb(settings: any = READY) {
         const r = [...invoices].reverse().find((i) => matches(i, where));
         return r ? { ...r } : null;
       },
+      findMany: async ({ where, take }) =>
+        [...invoices]
+          .reverse()
+          .filter((i) => matches(i, where))
+          .slice(0, take),
+      count: async ({ where }) => invoices.filter((i) => matches(i, where)).length,
       create: async ({ data }) => {
         if (invoices.some((i) => i.saleId === data.saleId && i.type === data.type)) throw new Error('venta repetida');
-        const row = { id: `i${invoices.length + 1}`, cae: null, caeExpires: null, ...data };
+        const row = { id: `i${invoices.length + 1}`, cae: null, caeExpires: null, creditOfId: null, createdAt: new Date(2026, 10, 27, 0, invoices.length), ...data };
         invoices.push(row);
         return { ...row };
       },
@@ -167,5 +173,40 @@ describe('Facturar una venta', () => {
   it('valida los datos del cliente', async () => {
     await expect(build().invoices.emit('a', 's1', { docType: 80, docNumber: '20000000002' })).rejects.toThrow('CUIT del cliente');
     expect(toReceiver({ docType: 96, docNumber: '30123456', ivaCondition: 1 }).ivaCondition).toBe(5);
+  });
+});
+
+describe('Anular con nota de crédito', () => {
+  it('emite la nota C por el total, asociada a la factura, y no la repite', async () => {
+    const { invoices, arca } = build();
+    const invoice = await invoices.emit('a', 's1');
+    const [a, b] = await Promise.all([invoices.creditNote('a', invoice.id), invoices.creditNote('a', invoice.id)]);
+    expect(a).toMatchObject({ status: 'authorized', credit: true, letter: 'C', type: 13, total: 12100 });
+    expect(b.cae).toBe(a.cae);
+    expect(arca.authorize).toHaveBeenCalledTimes(2); // la factura y una sola nota
+    const sent = arca.authorize.mock.calls[1][2] as any;
+    expect(sent.creditOf).toMatchObject({ type: 11, pointOfSale: 1, number: 1 });
+  });
+
+  it('solo anula facturas autorizadas y propias', async () => {
+    const { invoices, arca } = build();
+    arca.fail = 'before';
+    const pending = await invoices.emit('a', 's1');
+    arca.fail = null;
+    await expect(invoices.creditNote('a', pending.id)).rejects.toThrow('autorizada');
+    await expect(invoices.creditNote('b', pending.id)).rejects.toThrow('Factura no encontrada');
+  });
+
+  it('el historial muestra cada factura con su anulación y cuántas quedaron sin terminar', async () => {
+    const { invoices, arca } = build();
+    const first = await invoices.emit('a', 's1');
+    arca.fail = 'before';
+    await invoices.creditNote('a', first.id);
+    const list = await invoices.list('a');
+    expect(list.unfinished).toBe(1);
+    expect(list.next).toBeNull();
+    expect(list.items.find((i) => i.id === first.id)?.creditNote).toMatchObject({ status: 'pending' });
+    expect(list.items.find((i) => i.credit)?.creditOf).toMatchObject({ id: first.id, number: 1 });
+    expect((await invoices.list('a', { filter: 'unfinished' })).items).toHaveLength(1);
   });
 });
