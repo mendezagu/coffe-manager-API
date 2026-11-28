@@ -17,6 +17,7 @@ export interface FiscalInput {
   address?: string;
   grossIncome?: string;
   activityStart?: string;
+  invoiceMode?: 'ask' | 'always';
 }
 
 export interface CheckStep {
@@ -25,7 +26,7 @@ export interface CheckStep {
   detail: string;
 }
 
-const EMPTY = { condition: 'monotributo', cuit: '', pointOfSale: 1, legalName: '', address: '', grossIncome: '', activityStart: '' };
+const EMPTY = { condition: 'monotributo', cuit: '', pointOfSale: 1, legalName: '', address: '', grossIncome: '', activityStart: '', invoiceMode: 'ask' };
 
 @Injectable()
 export class FiscalService {
@@ -35,7 +36,7 @@ export class FiscalService {
   constructor(private readonly prisma: PrismaService) {}
 
   /** Certificado del servidor (se lee una vez; para cambiarlo se reinicia). */
-  protected setup(): ArcaSetup {
+  serverSetup(): ArcaSetup {
     if (!this.loaded?.config) this.loaded = loadArcaConfig();
     return this.loaded;
   }
@@ -45,8 +46,8 @@ export class FiscalService {
   }
 
   /** Servicio de facturación de ARCA actuando en nombre del CUIT indicado. */
-  protected wsfe(cuit: string): Wsfe {
-    const setup = this.setup();
+  service(cuit: string): Wsfe {
+    const setup = this.serverSetup();
     if (!setup.config) throw new BadRequestException(setup.problem);
     const { config } = setup;
     // Una sola instancia: así dos pedidos a la vez comparten el mismo ticket de acceso
@@ -57,7 +58,7 @@ export class FiscalService {
 
   async view(tenantId: string) {
     const row = await this.prisma.fiscalSettings.findUnique({ where: { tenantId } });
-    const setup = this.setup();
+    const setup = this.serverSetup();
     const data = row ?? EMPTY;
     return {
       condition: data.condition as IssuerCondition,
@@ -67,6 +68,7 @@ export class FiscalService {
       address: data.address,
       grossIncome: data.grossIncome,
       activityStart: data.activityStart,
+      invoiceMode: data.invoiceMode as 'ask' | 'always',
       approved: !!row?.cuit && row.approvedCuit === row.cuit,
       lastCheckAt: row?.lastCheckAt ?? null,
       lastCheckOk: row?.lastCheckOk ?? false,
@@ -106,6 +108,7 @@ export class FiscalService {
       address,
       grossIncome,
       activityStart,
+      invoiceMode: input.invoiceMode ?? previous?.invoiceMode ?? 'ask',
     };
     // Si cambia lo que se prueba, la última prueba de conexión deja de valer
     const changed = !previous || previous.cuit !== cuit || previous.pointOfSale !== data.pointOfSale || previous.condition !== data.condition;
@@ -127,7 +130,7 @@ export class FiscalService {
       return { ok, steps };
     };
 
-    const setup = this.setup();
+    const setup = this.serverSetup();
     if (!setup.config) {
       add('Configuración de Tavolapp', 'error', setup.problem as string);
       return finish();
@@ -139,7 +142,7 @@ export class FiscalService {
       return finish();
     }
 
-    const wsfe = this.wsfe(row.cuit);
+    const wsfe = this.service(row.cuit);
     let label = 'Servidores de ARCA';
     try {
       const status = await wsfe.status();
@@ -166,7 +169,7 @@ export class FiscalService {
   }
 
   /** Mensaje entendible para los rechazos más comunes de ARCA. */
-  private explain(error: unknown, representativeCuit: string): string {
+  explain(error: unknown, representativeCuit: string): string {
     if (!(error instanceof ArcaError)) return 'Ocurrió un problema inesperado. Probá de nuevo.';
     if (error.code === '600' || /no apareci[oó] CUIT|representad|notAuthorized|not authorized/i.test(error.message)) {
       return `En ARCA falta autorizar al CUIT ${representativeCuit} para el servicio "Facturación electrónica" en nombre de tu CUIT.`;

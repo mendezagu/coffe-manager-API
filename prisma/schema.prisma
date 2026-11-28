@@ -1055,6 +1055,8 @@ model FiscalSettings {
   // CUIT que la plataforma verificó que es de este negocio: sin eso no se factura en producción
   // (el certificado es de Tavolapp: así nadie puede facturar a nombre de otro)
   approvedCuit  String @default("")
+  // ask: quien cobra elige en cada venta | always: se facturan todas
+  invoiceMode   String @default("ask")
   // última prueba de conexión
   lastCheckAt   DateTime?
   lastCheckOk   Boolean   @default(false)
@@ -1104,7 +1106,8 @@ model Invoice {
   updatedAt   DateTime @updatedAt
 
   @@unique([env, cuit, pointOfSale, type, number])
+  // una venta no se factura dos veces
+  @@unique([saleId, env, type])
   @@index([tenantId, createdAt])
-  @@index([saleId])
   @@map("invoices")
 }

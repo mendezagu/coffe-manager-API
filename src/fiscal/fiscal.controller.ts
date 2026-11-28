@@ -15,6 +15,7 @@ class FiscalDto {
   @IsOptional() @IsString() @MaxLength(160) address?: string;
   @IsOptional() @IsString() @MaxLength(40) grossIncome?: string;
   @IsOptional() @IsString() @MaxLength(10) activityStart?: string;
+  @IsOptional() @IsIn(['ask', 'always']) invoiceMode?: 'ask' | 'always';
 }
 
 // Datos fiscales del negocio: solo el administrador, y con un plan que incluya la facturación

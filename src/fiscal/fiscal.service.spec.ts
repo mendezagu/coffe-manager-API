@@ -50,7 +50,7 @@ function arca(lastNumberReply = '<CbteNro>3</CbteNro>'): Transport {
 class TestService extends FiscalService {
   vars = VARS;
   reply = arca();
-  protected setup() {
+  serverSetup() {
     return loadArcaConfig(this.vars);
   }
   protected transport() {
