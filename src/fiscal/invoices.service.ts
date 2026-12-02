@@ -39,7 +39,7 @@ const SALE_FIELDS = {
   takeaway: true,
   totalAmount: true,
   globalDiscountPct: true,
-  items: { select: { name: true, quantity: true, lineTotal: true, isPromo: true } },
+  items: { select: { name: true, quantity: true, unitPrice: true, discountPct: true, lineTotal: true, isPromo: true } },
 };
 type ArcaConfig = NonNullable<ArcaSetup['config']>;
 const LETTERS: Record<number, string> = { 1: 'A', 3: 'A', 6: 'B', 8: 'B', 11: 'C', 13: 'C' };
@@ -405,6 +405,8 @@ export class InvoicesService implements OnModuleInit, OnModuleDestroy {
       letter: LETTERS[row.type] ?? '',
       type: row.type,
       credit: CREDIT_TYPES.includes(row.type),
+      // cuándo se autorizó (una autorizada ya no se vuelve a tocar)
+      issuedAt: row.updatedAt,
       pointOfSale: row.pointOfSale,
       number: authorized ? row.number : null,
       cae: row.cae,
