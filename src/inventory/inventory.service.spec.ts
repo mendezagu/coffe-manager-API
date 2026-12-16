@@ -143,6 +143,59 @@ describe('Inventario', () => {
       expect(move).toMatchObject({ type: 'PURCHASE', quantity: 1000, balanceAfter: 2000, unitCost: 0.04, supplier: 'Tostadero Sur', note: 'Factura 123' });
     });
 
+    it('una factura entra entera: suma a los que existen, crea los nuevos y calcula el costo por unidad', async () => {
+      const cafe = await stock('Café', 'g', 1000, 0.02);
+
+      const result = await inventory.purchaseMany(tenantId, 'Ana', {
+        supplier: 'Distribuidora Norte',
+        lines: [
+          { stockItemId: cafe.id, quantity: 1000, totalCost: 40 },
+          { name: 'Azúcar', unit: 'kg', quantity: 10, totalCost: 12000 },
+        ],
+      });
+
+      expect(result).toEqual({ lines: 2, created: 1 });
+      const items = await inventory.listItems(tenantId);
+      expect(items.find((i) => i.name === 'Café')).toMatchObject({ onHand: 2000, costPerUnit: 0.03 });
+      expect(items.find((i) => i.name === 'Azúcar')).toMatchObject({ unit: 'kg', onHand: 10, costPerUnit: 1200 });
+      expect(await inventory.lastCosts(tenantId)).toMatchObject({ [cafe.id]: 0.04 });
+    });
+
+    it('la factura puede fijar el aviso de stock bajo; sin mínimo, queda el que había', async () => {
+      const cafe = await prisma.stockItem.create({ data: { tenantId, name: 'Cacao', unit: 'kg', minStock: 2 } });
+      await inventory.purchaseMany(tenantId, 'Ana', { lines: [{ stockItemId: cafe.id, quantity: 1 }, { name: 'Canela', unit: 'kg', quantity: 3, minStock: 1 }] });
+      expect((await prisma.stockItem.findUniqueOrThrow({ where: { id: cafe.id } })).minStock).toBe(2);
+      expect((await prisma.stockItem.findFirstOrThrow({ where: { tenantId, name: 'Canela' } })).minStock).toBe(1);
+      await inventory.purchaseMany(tenantId, 'Ana', { lines: [{ stockItemId: cafe.id, quantity: 1, minStock: 5 }] });
+      expect((await prisma.stockItem.findUniqueOrThrow({ where: { id: cafe.id } })).minStock).toBe(5);
+    });
+
+    it('guarda la categoría del insumo; sin categoría en el renglón, queda la que había', async () => {
+      await inventory.purchaseMany(tenantId, 'Ana', { lines: [{ name: 'Muzzarella', unit: 'kg', quantity: 3, category: 'Lácteos' }] });
+      const item = await prisma.stockItem.findFirstOrThrow({ where: { tenantId, name: 'Muzzarella' } });
+      expect(item.category).toBe('Lácteos');
+      await inventory.purchaseMany(tenantId, 'Ana', { lines: [{ stockItemId: item.id, quantity: 1 }] });
+      expect((await prisma.stockItem.findUniqueOrThrow({ where: { id: item.id } })).category).toBe('Lácteos');
+      expect((await inventory.updateItem(tenantId, item.id, { category: 'Quesos' })).category).toBe('Quesos');
+      expect((await inventory.updateItem(tenantId, item.id, { category: ' ' })).category).toBeNull();
+    });
+
+    it('si un renglón de la factura falla, no se guarda ninguno', async () => {
+      const cafe = await stock('Café', 'g', 1000, 0.02);
+      const ajeno = await stock('Ajeno', 'g', 5, 0, 0, otherTenantId);
+
+      await expect(
+        inventory.purchaseMany(tenantId, 'Ana', { lines: [{ stockItemId: cafe.id, quantity: 500 }, { name: ' cafe ', unit: 'g', quantity: 1 }] }),
+      ).rejects.toThrow(/Ya existe un insumo/);
+      await expect(
+        inventory.purchaseMany(tenantId, 'Ana', { lines: [{ stockItemId: cafe.id, quantity: 500 }, { stockItemId: ajeno.id, quantity: 1 }] }),
+      ).rejects.toThrow(NotFoundException);
+
+      expect(await onHand(cafe.id)).toBe(1000);
+      expect(await onHand(ajeno.id)).toBe(5);
+      expect(await inventory.movements(tenantId, {})).toHaveLength(0);
+    });
+
     it('con stock en cero, el costo de la compra pasa a ser el costo del insumo', async () => {
       const item = await stock('Leche', 'ml', 0, 0.5);
 

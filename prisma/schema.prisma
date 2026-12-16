@@ -591,6 +591,8 @@ model StockItem {
   tenant   Tenant @relation(fields: [tenantId], references: [id], onDelete: Cascade)
 
   name        String
+  // lácteos, fiambres, almacén… null = nadie la eligió todavía (el panel la sugiere por el nombre)
+  category    String?
   // unidad de medida: se carga y se descuenta siempre en esta unidad (unidad, g, kg, ml, l)
   unit        String   @default("unidad")
   // existencias actuales; puede quedar negativo si se vendió sin stock (hay un aviso)

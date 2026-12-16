@@ -31,6 +31,13 @@ export interface ItemInput {
   costPerUnit?: number;
   active?: boolean;
   initialQuantity?: number;
+  category?: string;
+}
+
+// vacío = sin elegir
+function cleanCategory(value: string | null | undefined): string | null | undefined {
+  if (value === undefined || value === null) return value;
+  return value.trim().slice(0, 40) || null;
 }
 
 @Injectable()
@@ -54,6 +61,7 @@ export class InventoryService {
     return items.map((i) => ({
       _id: i.id,
       name: i.name,
+      category: i.category,
       unit: i.unit,
       onHand: i.onHand,
       minStock: i.minStock,
@@ -76,7 +84,7 @@ export class InventoryService {
 
     try {
       return await this.prisma.$transaction(async (tx) => {
-        const item = await tx.stockItem.create({ data: { tenantId, name, unit, minStock, costPerUnit, onHand: initial } });
+        const item = await tx.stockItem.create({ data: { tenantId, name, unit, minStock, costPerUnit, onHand: initial, category: cleanCategory(input.category) } });
         if (initial > 0) {
           await tx.stockMovement.create({
             data: { tenantId, stockItemId: item.id, type: 'ADJUSTMENT', quantity: initial, balanceAfter: initial, note: 'Stock inicial', createdBy: actorName },
@@ -103,6 +111,7 @@ export class InventoryService {
         where: { id },
         data: {
           name,
+          category: cleanCategory(input.category),
           active: input.active,
           minStock: input.minStock === undefined ? undefined : this.cleanQty(input.minStock, 'El stock mínimo', true),
           costPerUnit: input.costPerUnit === undefined ? undefined : this.cleanQty(input.costPerUnit, 'El costo', true),
@@ -138,7 +147,12 @@ export class InventoryService {
     const quantity = this.cleanQty(input.quantity, 'La cantidad');
     const unitCostInput = input.unitCost === undefined || input.unitCost === null ? undefined : this.cleanQty(input.unitCost, 'El costo', true);
 
-    return this.prisma.$transaction(async (tx) => {
+    return this.prisma.$transaction((tx) => this.applyPurchase(tx, tenantId, actorName, id, { quantity, unitCost: unitCostInput, supplier: input.supplier, note: input.note }));
+  }
+
+  private async applyPurchase(tx: Prisma.TransactionClient, tenantId: string, actorName: string, id: string, input: { quantity: number; unitCost?: number; supplier?: string; note?: string }) {
+      const { quantity } = input;
+      const unitCostInput = input.unitCost;
       const item = await this.lockedItem(tx, tenantId, id);
       const onHand = round4(item.onHand + quantity);
       // promedio ponderado: lo que ya había (a su costo) + lo que entra (al costo de esta compra)
@@ -160,7 +174,67 @@ export class InventoryService {
         },
       });
       return this.mapItem(updated);
+  }
+
+  /**
+   * Una compra entera (la factura): varios renglones en una sola transacción, o entra todo o no entra nada.
+   * Cada renglón es un insumo existente (stockItemId) o uno nuevo (name + unit). `quantity` va en la unidad
+   * del insumo y `totalCost` es lo que se pagó por el renglón: el costo por unidad se calcula acá.
+   */
+  async purchaseMany(
+    tenantId: string,
+    actorName: string,
+    input: { lines: { stockItemId?: string; name?: string; unit?: string; quantity: number; totalCost?: number; minStock?: number; category?: string }[]; supplier?: string; note?: string },
+  ) {
+    if (!input.lines?.length) throw new BadRequestException('La compra no tiene ningún renglón');
+    const lines = input.lines.map((l) => {
+      const quantity = this.cleanQty(l.quantity, 'La cantidad');
+      const totalCost = l.totalCost === undefined || l.totalCost === null ? undefined : this.cleanQty(l.totalCost, 'Lo que pagaste', true);
+      const unitCost = totalCost === undefined ? undefined : round4(totalCost / quantity);
+      // sin mínimo en el renglón, el que tenía el insumo queda como está
+      const minStock = l.minStock === undefined || l.minStock === null ? undefined : this.cleanQty(l.minStock, 'El mínimo', true);
+      return l.stockItemId
+        ? { id: l.stockItemId, quantity, unitCost, minStock, category: cleanCategory(l.category) }
+        : { id: null, name: this.cleanName(l.name), unit: this.cleanUnit(l.unit ?? 'unidad'), quantity, unitCost, minStock, category: cleanCategory(l.category) };
     });
+
+    try {
+      return await this.prisma.$transaction(async (tx) => {
+        // se bloquean en orden fijo: dos compras a la vez con los mismos insumos no se traban entre sí
+        const ids = [...new Set(lines.flatMap((l) => (l.id ? [l.id] : [])))].sort();
+        for (const id of ids) await this.lockedItem(tx, tenantId, id);
+
+        const names = new Set((await tx.stockItem.findMany({ where: { tenantId }, select: { name: true } })).map((i) => normalize(i.name)));
+        let created = 0;
+        for (const line of lines) {
+          let id = line.id;
+          if (!id) {
+            const { name, unit } = line as { name: string; unit: string };
+            if (names.has(normalize(name))) throw new ConflictException(`Ya existe un insumo llamado "${name}". Elegilo de la lista.`);
+            names.add(normalize(name));
+            id = (await tx.stockItem.create({ data: { tenantId, name, unit } })).id;
+            created++;
+          }
+          if (line.minStock !== undefined || line.category !== undefined) await tx.stockItem.update({ where: { id }, data: { minStock: line.minStock, category: line.category } });
+          await this.applyPurchase(tx, tenantId, actorName, id, { quantity: line.quantity, unitCost: line.unitCost, supplier: input.supplier, note: input.note });
+        }
+        return { lines: lines.length, created };
+      }, { timeout: 20000 });
+    } catch (error) {
+      this.rethrowDuplicate(error);
+      throw error;
+    }
+  }
+
+  /** A cuánto se compró cada insumo la última vez (por su unidad de medida), para comparar al cargar una compra. */
+  async lastCosts(tenantId: string): Promise<Record<string, number>> {
+    const rows = await this.prisma.stockMovement.findMany({
+      where: { tenantId, type: 'PURCHASE', unitCost: { not: null } },
+      orderBy: { createdAt: 'desc' },
+      distinct: ['stockItemId'],
+      select: { stockItemId: true, unitCost: true },
+    });
+    return Object.fromEntries(rows.map((r) => [r.stockItemId, r.unitCost as number]));
   }
 
   /** Merma: rotura, vencimiento, error. Siempre con motivo. */
@@ -212,9 +286,9 @@ export class InventoryService {
     });
   }
 
-  async movements(tenantId: string, filter: { stockItemId?: string; limit?: number }) {
+  async movements(tenantId: string, filter: { stockItemId?: string; limit?: number; type?: 'PURCHASE' | 'SALE' | 'WASTE' | 'ADJUSTMENT' }) {
     const rows = await this.prisma.stockMovement.findMany({
-      where: { tenantId, ...(filter.stockItemId ? { stockItemId: filter.stockItemId } : {}) },
+      where: { tenantId, ...(filter.stockItemId ? { stockItemId: filter.stockItemId } : {}), ...(filter.type ? { type: filter.type } : {}) },
       include: { stockItem: { select: { name: true, unit: true } } },
       orderBy: { createdAt: 'desc' },
       take: Math.min(Math.max(filter.limit ?? 100, 1), 500),
@@ -350,6 +424,7 @@ export class InventoryService {
     return {
       _id: i.id,
       name: i.name,
+      category: i.category,
       unit: i.unit,
       onHand: i.onHand,
       minStock: i.minStock,

@@ -23,6 +23,7 @@ import { InventoryService } from './inventory.service';
 
 class CreateItemDto {
   @IsString() @MaxLength(60) name: string;
+  @IsOptional() @IsString() @MaxLength(40) category?: string;
   @IsOptional() @IsIn(UNITS as unknown as string[]) unit?: string;
   @IsOptional() @IsNumber() @Min(0) minStock?: number;
   @IsOptional() @IsNumber() @Min(0) costPerUnit?: number;
@@ -31,6 +32,7 @@ class CreateItemDto {
 
 class UpdateItemDto {
   @IsOptional() @IsString() @MaxLength(60) name?: string;
+  @IsOptional() @IsString() @MaxLength(40) category?: string;
   @IsOptional() @IsString() unit?: string;
   @IsOptional() @IsNumber() @Min(0) minStock?: number;
   @IsOptional() @IsNumber() @Min(0) costPerUnit?: number;
@@ -40,6 +42,22 @@ class UpdateItemDto {
 class PurchaseDto {
   @IsNumber() @Min(0.0001) quantity: number;
   @IsOptional() @IsNumber() @Min(0) unitCost?: number;
+  @IsOptional() @IsString() @MaxLength(80) supplier?: string;
+  @IsOptional() @IsString() @MaxLength(200) note?: string;
+}
+
+class PurchaseLineDto {
+  @IsOptional() @IsString() stockItemId?: string;
+  @IsOptional() @IsString() @MaxLength(60) name?: string;
+  @IsOptional() @IsIn(UNITS as unknown as string[]) unit?: string;
+  @IsNumber() @Min(0.0001) quantity: number;
+  @IsOptional() @IsNumber() @Min(0) totalCost?: number;
+  @IsOptional() @IsNumber() @Min(0) minStock?: number;
+  @IsOptional() @IsString() @MaxLength(40) category?: string;
+}
+
+class BatchPurchaseDto {
+  @IsArray() @ArrayNotEmpty() @ArrayMaxSize(100) @ValidateNested({ each: true }) @Type(() => PurchaseLineDto) lines: PurchaseLineDto[];
   @IsOptional() @IsString() @MaxLength(80) supplier?: string;
   @IsOptional() @IsString() @MaxLength(200) note?: string;
 }
@@ -84,6 +102,7 @@ class OptionIngredientsDto {
 }
 
 class MovementsQuery {
+  @IsOptional() @IsIn(['PURCHASE', 'SALE', 'WASTE', 'ADJUSTMENT']) type?: 'PURCHASE' | 'SALE' | 'WASTE' | 'ADJUSTMENT';
   @IsOptional() @IsString() stockItemId?: string;
   @IsOptional() @Type(() => Number) @IsInt() @Min(1) @Max(500) limit?: number;
 }
@@ -123,6 +142,16 @@ export class InventoryController {
   @Post('items/:id/purchase')
   purchase(@TenantId() tenantId: string, @Req() req: any, @Param('id') id: string, @Body() dto: PurchaseDto) {
     return this.inventory.purchase(tenantId, req.user.name, id, dto);
+  }
+
+  @Post('purchases')
+  purchaseMany(@TenantId() tenantId: string, @Req() req: any, @Body() dto: BatchPurchaseDto) {
+    return this.inventory.purchaseMany(tenantId, req.user.name, dto);
+  }
+
+  @Get('purchases/last-costs')
+  lastCosts(@TenantId() tenantId: string) {
+    return this.inventory.lastCosts(tenantId);
   }
 
   @Post('items/:id/waste')
