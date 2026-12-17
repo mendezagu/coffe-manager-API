@@ -1,15 +1,17 @@
-import { BadRequestException, Body, Controller, Delete, Get, Headers, Param, Patch, Post, Put, Req, UseGuards } from '@nestjs/common';
+import { BadRequestException, Body, Controller, Delete, Get, Headers, Param, ParseIntPipe, Patch, Post, Put, Req, Res, UseGuards } from '@nestjs/common';
 import { Role } from '@prisma/client';
 import { ArrayMaxSize, IsArray, IsBoolean, IsOptional, IsString, MaxLength } from 'class-validator';
 import { Public } from '../auth/public.decorator';
 import { Roles } from '../auth/roles.decorator';
 import { PlatformUserGuard } from '../hotels/platform-auth';
-import { AnnouncementsService, MAX_ANNOUNCEMENT_GIF_BYTES, MAX_BODY, MAX_IMAGES, MAX_TITLE } from './announcements.service';
+import { AnnouncementsService, MAX_ANNOUNCEMENT_FILE_BYTES, MAX_ANNOUNCEMENT_GIF_BYTES, MAX_BODY, MAX_FILES, MAX_IMAGES, MAX_TITLE } from './announcements.service';
 
 class AnnouncementDto {
   @IsOptional() @IsString() @MaxLength(MAX_TITLE + 50) title?: string;
   @IsOptional() @IsString() @MaxLength(MAX_BODY + 500) body?: string;
   @IsOptional() @IsArray() @ArrayMaxSize(MAX_IMAGES + 4) @IsString({ each: true }) @MaxLength(120, { each: true }) imageKeys?: string[];
+  @IsOptional() @IsArray() @ArrayMaxSize(MAX_FILES + 2) attachments?: { key: string; name: string }[];
+  @IsOptional() @IsBoolean() downloadable?: boolean;
   @IsOptional() @IsBoolean() important?: boolean;
   @IsOptional() @IsBoolean() showTag?: boolean;
 }
@@ -18,7 +20,7 @@ class AnnouncementDto {
 // cortar en seco hace que el navegador vea la conexión caída y nunca llegue a mostrar el mensaje de error.
 const DRAIN_LIMIT = 60 * 1024 * 1024; // lo máximo que se recibe de más antes de cortar
 
-async function readBody(req: any, max: number): Promise<Buffer> {
+async function readBody(req: any, max: number, tooBig = 'La imagen pesa demasiado. Probá con una más chica.'): Promise<Buffer> {
   const chunks: Buffer[] = [];
   let size = 0;
   for await (const chunk of req) {
@@ -26,7 +28,7 @@ async function readBody(req: any, max: number): Promise<Buffer> {
     if (size <= max) chunks.push(chunk);
     else if (size > max + DRAIN_LIMIT) break; // un envío enorme sí se corta
   }
-  if (size > max) throw new BadRequestException('La imagen pesa demasiado. Probá con una más chica.');
+  if (size > max) throw new BadRequestException(tooBig);
   return Buffer.concat(chunks);
 }
 
@@ -54,6 +56,13 @@ export class AnnouncementsPlatformController {
     // Se lee hasta el máximo de un GIF; el servicio aplica el límite que corresponde a cada tipo
     const data = await readBody(req, MAX_ANNOUNCEMENT_GIF_BYTES);
     return this.announcements.uploadImage(String(contentType ?? '').split(';')[0].trim(), data);
+  }
+
+  // PDF para adjuntar (por ejemplo, un instructivo): llega tal cual, con Content-Type: application/pdf
+  @Post('files')
+  async file(@Headers('content-type') contentType: string, @Req() req: any) {
+    const data = await readBody(req, MAX_ANNOUNCEMENT_FILE_BYTES, 'El PDF pesa demasiado (máximo 5 MB).');
+    return this.announcements.uploadFile(String(contentType ?? '').split(';')[0].trim(), data);
   }
 
   @Put(':id')
@@ -91,6 +100,19 @@ export class AnnouncementsController {
   @Get('unread')
   unread(@Req() req: any) {
     return this.announcements.unreadFor(req.user.id);
+  }
+
+  // Descarga del PDF número `index` de una novedad (solo si se marcó como descargable)
+  @Get(':id/files/:index')
+  async download(@Param('id') id: string, @Param('index', ParseIntPipe) index: number, @Res() res: any) {
+    const file = await this.announcements.downloadFile(id, index);
+    const safe = file.name.replace(/[\r\n"\\]/g, '_');
+    res.set({
+      'Content-Type': 'application/pdf',
+      'Content-Disposition': `attachment; filename="${safe.replace(/[^\x20-\x7e]/g, '_')}"; filename*=UTF-8''${encodeURIComponent(file.name)}`,
+      'Content-Length': String(file.data.length),
+    });
+    res.send(file.data);
   }
 
   @Post('read-all')

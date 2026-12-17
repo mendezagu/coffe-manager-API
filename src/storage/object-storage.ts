@@ -137,7 +137,7 @@ export class ObjectStorageService {
     if (!res.ok) throw new Error(`No se pudo guardar el archivo (${res.status})`);
   }
 
-  private async call(method: 'HEAD' | 'DELETE', key: string): Promise<Response> {
+  private async call(method: 'GET' | 'HEAD' | 'DELETE', key: string): Promise<Response> {
     const input = this.base(method, key);
     return fetch(`https://${input.host}${input.path}`, { method, headers: { ...authHeaders(input) } });
   }
@@ -148,6 +148,14 @@ export class ObjectStorageService {
     if (res.status === 404) return null;
     if (!res.ok) throw new Error(`No se pudo consultar el archivo (${res.status})`);
     return { size: Number(res.headers.get('content-length') ?? 0), contentType: res.headers.get('content-type') ?? '' };
+  }
+
+  /** Trae el archivo completo (null si no existe). */
+  async get(key: string): Promise<Buffer | null> {
+    const res = await this.call('GET', key);
+    if (res.status === 404) return null;
+    if (!res.ok) throw new Error(`No se pudo leer el archivo (${res.status})`);
+    return Buffer.from(await res.arrayBuffer());
   }
 
   /** Borra el archivo; si ya no estaba, no pasa nada. */

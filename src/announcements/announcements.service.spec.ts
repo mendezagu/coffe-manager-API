@@ -1,4 +1,4 @@
-import { BadRequestException, NotFoundException, ServiceUnavailableException } from '@nestjs/common';
+import { BadRequestException, ForbiddenException, NotFoundException, ServiceUnavailableException } from '@nestjs/common';
 import { PrismaClient, Role } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
 import { ObjectStorageService } from '../storage/object-storage';
@@ -13,7 +13,7 @@ if (!TEST_DATABASE_URL) {
 describe('Novedades de la plataforma', () => {
   let prisma: PrismaService;
   let service: AnnouncementsService;
-  let storage: { enabled: boolean; put: jest.Mock; delete: jest.Mock };
+  let storage: { enabled: boolean; put: jest.Mock; delete: jest.Mock; get: jest.Mock };
   let adminA: string;
   let adminB: string;
 
@@ -28,7 +28,7 @@ describe('Novedades de la plataforma', () => {
   beforeEach(async () => {
     await prisma.announcement.deleteMany({});
     await prisma.tenant.deleteMany({});
-    storage = { enabled: true, put: jest.fn().mockResolvedValue(undefined), delete: jest.fn().mockResolvedValue(undefined) };
+    storage = { enabled: true, put: jest.fn().mockResolvedValue(undefined), delete: jest.fn().mockResolvedValue(undefined), get: jest.fn().mockResolvedValue(Buffer.from('%PDF-1.4 x')) };
     service = new AnnouncementsService(prisma, storage as unknown as ObjectStorageService);
     const t1 = await prisma.tenant.create({ data: { name: 'Local A' } });
     const t2 = await prisma.tenant.create({ data: { name: 'Local B' } });
@@ -106,6 +106,44 @@ describe('Novedades de la plataforma', () => {
     await expect(service.create({ title: 'x', body: 'x', imageKeys: ['t/otro-negocio/menu/foto.webp'] })).rejects.toThrow(BadRequestException);
     const keys = Array.from({ length: 7 }, (_, i) => `platform/announcements/${String(i).padStart(16, '0')}.webp`);
     await expect(service.create({ title: 'x', body: 'x', imageKeys: keys })).rejects.toThrow(BadRequestException);
+  });
+
+  it('adjunta PDF: valida tipo, tamaño y contenido, y borra del almacenamiento los que se sacan', async () => {
+    await expect(service.uploadFile('image/png', Buffer.from('%PDF-1.4'))).rejects.toThrow(BadRequestException);
+    await expect(service.uploadFile('application/pdf', Buffer.alloc(0))).rejects.toThrow(BadRequestException);
+    await expect(service.uploadFile('application/pdf', Buffer.from('no es un pdf'))).rejects.toThrow(BadRequestException);
+    await expect(service.uploadFile('application/pdf', Buffer.concat([Buffer.from('%PDF-'), Buffer.alloc(5 * 1024 * 1024)]))).rejects.toThrow(BadRequestException);
+    const pdf = await service.uploadFile('application/pdf', Buffer.from('%PDF-1.4 contenido'));
+    expect(pdf.key).toMatch(/^platform\/announcements\/[0-9a-f]{16}\.pdf$/);
+    await expect(service.create({ title: 'x', body: 'x', attachments: [{ key: pdf.key, name: '' }] })).rejects.toThrow(BadRequestException);
+    await expect(service.create({ title: 'x', body: 'x', attachments: [{ key: 'platform/announcements/0000000000000000.webp', name: 'a.pdf' }] })).rejects.toThrow(BadRequestException);
+    const created = await service.create({ title: 'x', body: 'x', attachments: [{ key: pdf.key, name: 'Instructivo.pdf' }] });
+    expect(created.attachments).toEqual([expect.objectContaining({ key: pdf.key, name: 'Instructivo.pdf' })]);
+    const [listed] = await service.listAll();
+    expect(listed.attachments).toHaveLength(1);
+    await service.update(created.id, { title: 'y' });
+    expect((await service.listAll())[0].attachments).toHaveLength(1);
+    await service.update(created.id, { attachments: [] });
+    expect(storage.delete).toHaveBeenCalledWith(pdf.key);
+    expect((await service.listAll())[0].attachments).toEqual([]);
+    const again = await service.uploadFile('application/pdf', Buffer.from('%PDF-1.4 otro'));
+    const withFile = await service.create({ title: 'z', body: 'z', attachments: [{ key: again.key, name: 'Otro.pdf' }] });
+    await service.remove(withFile.id);
+    expect(storage.delete).toHaveBeenCalledWith(again.key);
+  });
+
+  it('la descarga del PDF solo funciona si la novedad está publicada y marcada como descargable', async () => {
+    const pdf = await service.uploadFile('application/pdf', Buffer.from('%PDF-1.4 contenido'));
+    const a = await draft({ attachments: [{ key: pdf.key, name: 'Instructivo.pdf' }] });
+    expect(a.downloadable).toBe(false);
+    await expect(service.downloadFile(a.id, 0)).rejects.toThrow(NotFoundException); // borrador
+    await service.publish(a.id);
+    await expect(service.downloadFile(a.id, 0)).rejects.toThrow(ForbiddenException); // no descargable
+    await service.update(a.id, { downloadable: true });
+    const got = await service.downloadFile(a.id, 0);
+    expect(got.name).toBe('Instructivo.pdf');
+    expect(got.data.length).toBeGreaterThan(0);
+    await expect(service.downloadFile(a.id, 5)).rejects.toThrow(NotFoundException);
   });
 
   it('sube imágenes con tipo y tamaño válidos; las que se sacan o se borran con la novedad se eliminan del almacenamiento', async () => {

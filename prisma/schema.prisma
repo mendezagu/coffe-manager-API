@@ -961,6 +961,10 @@ model Announcement {
   body        String
   // fotos o capturas: claves del almacenamiento (la dirección pública se arma al mostrarlas)
   imageKeys   String[]  @default([])
+  // archivos para descargar (PDF): [{ key, name }]; la dirección pública se arma al mostrarlos
+  attachments Json      @default("[]")
+  // si los administradores pueden descargar los PDF (si no, solo se ven en pantalla)
+  downloadable Boolean  @default(false)
   // importante: además de la campanita, se muestra en una ventana al entrar
   important   Boolean   @default(false)
   // si es importante: mostrar o no la etiqueta "Importante" en la novedad (la ventana al entrar se muestra igual)
