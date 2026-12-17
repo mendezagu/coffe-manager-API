@@ -14,6 +14,7 @@ import { ModifiersModule } from './modifiers/modifiers.module';
 import { CashModule } from './cash/cash.module';
 import { InventoryModule } from './inventory/inventory.module';
 import { SectorsModule } from './sectors/sectors.module';
+import { ActivityModule } from './activity/activity.module';
 import { AuthModule } from './auth/auth.module';
 import { UsersModule } from './users/users.module';
 import { KitchenModule } from './kitchen/kitchen.module';
@@ -44,6 +45,7 @@ import { FiscalModule } from './fiscal/fiscal.module';
     CashModule,
     InventoryModule,
     SectorsModule,
+    ActivityModule,
     AuthModule,
     UsersModule,
     KitchenModule,

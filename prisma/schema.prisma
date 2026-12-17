@@ -300,6 +300,7 @@ model Tenant {
 
   waiters        Waiter[]
   sectors        Sector[]
+  activityLogs   ActivityLog[]
   menuItems      MenuItem[]
   categories     Category[]
   modifierGroups ModifierGroup[]
@@ -1118,4 +1119,21 @@ model Invoice {
   @@unique([saleId, env, type, seq])
   @@index([tenantId, createdAt])
   @@map("invoices")
+}
+
+// Historial de acciones del local (quién hizo qué y desde qué dispositivo). Se conserva 90 días y nadie lo borra a mano.
+model ActivityLog {
+  id        String   @id @default(uuid())
+  tenantId  String
+  tenant    Tenant   @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  userId    String?
+  userName  String
+  device    String?
+  // frase con los nombres entre <strong>…</strong> (la arma la app; al mostrarla se escapa todo menos esas etiquetas)
+  action    String
+  createdAt DateTime @default(now())
+
+  @@index([tenantId, createdAt])
+  @@index([createdAt])
+  @@map("activity_logs")
 }

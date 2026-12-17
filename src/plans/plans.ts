@@ -20,7 +20,7 @@ export type Feature =
   | 'advanced_reports' // informativa
   | 'commission' // informativa
   | 'reservations' // informativa
-  | 'logs' // informativa: el historial vive en el navegador, así que solo lo bloquea la app
+  | 'logs' // historial de acciones (se guarda en el servidor, 90 días)
   | 'invoicing' // Facturación electrónica (ARCA)
   | 'hotels'; // informativa
 
